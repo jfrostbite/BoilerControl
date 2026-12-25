@@ -17,11 +17,10 @@ static int aht10_send_init(int fd) {
     }
     usleep(20000); // 等待20ms
 
-    // 发送初始化命令
+    // 发送初始化命令（部分新版 AHT10 会对 0xE1 返回 NACK/EIO，规格书注明该命令可忽略）
     uint8_t cmd[] = {AHT10_INIT, 0x08, 0x00};
     if (write(fd, cmd, 3) != 3) {
-        fprintf(stderr, "Failed to send init command to AHT10: %s\n", strerror(errno));
-        return -1;
+        fprintf(stderr, "AHT10 init command (0xE1) ignored/NACKed: %s\n", strerror(errno));
     }
 
     usleep(100000); // 等待100ms
