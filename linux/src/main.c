@@ -30,14 +30,15 @@
 
 // 全局变量
 static int running = 1;
-static int esp8266_online = 0;  // ESP8266在线状态
 static time_t last_heartbeat = 0;  // 上次发送心跳的时间
+static time_t last_cleanup = 0;    // 上次清理过期数据的时间
 
 static TempControl temp_control = {
     .day_temp_target = 21.0,    // 白天目标温度
     .night_temp_target = 20.0,  // 夜间目标温度
     .temp_hysteresis = 0.5,     // 温度滞后
     .heater_state = 0,          // 加热器状态
+    .esp8266_online = 0,        // ESP8266在线状态
     .current_temp = 0.0,        // 当前温度
     .current_humidity = 0.0,    // 当前湿度
     .day_start_hour = 6,        // 早上6点开始
@@ -94,6 +95,15 @@ void mqtt_connect_callback(struct mosquitto *mosq, void *obj, int result) {
     if (result == 0) {
         logger_log(LOG_LEVEL_INFO, "MQTT连接成功");
         print_local_ip();
+
+        int rc = mosquitto_subscribe(mosq, NULL, MQTT_TOPIC_STATE, 0);
+        if (rc != MOSQ_ERR_SUCCESS) {
+            logger_log(LOG_LEVEL_ERROR, "MQTT订阅失败(%s): %s", MQTT_TOPIC_STATE, mosquitto_strerror(rc));
+        }
+        rc = mosquitto_subscribe(mosq, NULL, MQTT_TOPIC_STATUS, 0);
+        if (rc != MOSQ_ERR_SUCCESS) {
+            logger_log(LOG_LEVEL_ERROR, "MQTT订阅失败(%s): %s", MQTT_TOPIC_STATUS, mosquitto_strerror(rc));
+        }
     } else {
         logger_log(LOG_LEVEL_ERROR, "MQTT连接失败，错误码：%d", result);
     }
@@ -150,10 +160,10 @@ void mqtt_message_callback(struct mosquitto *mosq, void *obj, const struct mosqu
     } else if (strcmp(message->topic, MQTT_TOPIC_STATUS) == 0) {
         // 更新ESP8266在线状态
         if (strncmp(message->payload, "online", 6) == 0) {
-            esp8266_online = 1;
+            temp_control.esp8266_online = 1;
             logger_log(LOG_LEVEL_INFO, "ESP8266已上线");
         } else if (strncmp(message->payload, "offline", 7) == 0) {
-            esp8266_online = 0;
+            temp_control.esp8266_online = 0;
             logger_log(LOG_LEVEL_INFO, "ESP8266已离线");
         }
     }
@@ -258,17 +268,6 @@ int main(int argc, char *argv[]) {
         return 1;
     }
 
-    // 订阅主题
-    rc = mosquitto_subscribe(mosq, NULL, MQTT_TOPIC_STATE, 0);
-    if (rc != MOSQ_ERR_SUCCESS) {
-        logger_log(LOG_LEVEL_ERROR, "MQTT订阅失败: %s", mosquitto_strerror(rc));
-    }
-    
-    rc = mosquitto_subscribe(mosq, NULL, MQTT_TOPIC_STATUS, 0);
-    if (rc != MOSQ_ERR_SUCCESS) {
-        logger_log(LOG_LEVEL_ERROR, "MQTT订阅失败: %s", mosquitto_strerror(rc));
-    }
-
     rc = mosquitto_loop_start(mosq);
     if (rc != MOSQ_ERR_SUCCESS) {
         logger_log(LOG_LEVEL_ERROR, "MQTT循环启动失败: %s", mosquitto_strerror(rc));
@@ -312,6 +311,14 @@ int main(int argc, char *argv[]) {
             last_heartbeat = current_time;
         }
 
+        // 每天定时清理一次过期数据
+        if (last_cleanup == 0) {
+            last_cleanup = current_time;
+        } else if (current_time - last_cleanup >= 86400) {
+            cleanup_old_data();
+            last_cleanup = current_time;
+        }
+
         float new_temp = 0.0f;
         float new_humidity = 0.0f;
         if (aht10_read_filtered(i2c_fd, &new_temp, &new_humidity) == 0) {
@@ -336,7 +343,7 @@ int main(int argc, char *argv[]) {
                 save_temp_data(temp_control.current_temp, temp_control.heater_state);
 
                 // 只在ESP8266在线时执行温控逻辑
-                if (esp8266_online) {
+                if (temp_control.esp8266_online) {
                     // 温度控制逻辑
                     temp_control_loop(&temp_control, mosq);
                 } else {

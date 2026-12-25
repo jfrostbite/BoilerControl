@@ -12,6 +12,7 @@
 #include <stdbool.h>
 #include <dirent.h>     // 用于目录操作
 #include <limits.h>     // 用于 PATH_MAX
+#include <pthread.h>
 #include "webserver.h"
 #include "logger.h"
 #include "index_html.h"
@@ -22,6 +23,20 @@ static struct MHD_Daemon *httpd;
 static TempControl *temp_control;
 static LogEntry logs[MAX_LOGS];  // 日志数组
 static int log_count = 0;        // 当前日志数量
+static pthread_mutex_t logs_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+typedef struct {
+    char buffer[2048];
+    size_t pos;
+} PostContext;
+
+static void request_completed(void *cls, struct MHD_Connection *connection,
+                              void **con_cls, enum MHD_RequestTerminationCode toe) {
+    if (*con_cls != NULL) {
+        free(*con_cls);
+        *con_cls = NULL;
+    }
+}
 
 // 初始化配置目录
 int init_config_dir(void) {
@@ -78,6 +93,7 @@ void add_log(const char *format, ...) {
     vsnprintf(message, sizeof(message), format, args);
     va_end(args);
     
+    pthread_mutex_lock(&logs_mutex);
     // 如果日志满了，移除最旧的日志
     if (log_count >= MAX_LOGS) {
         memmove(&logs[0], &logs[1], sizeof(LogEntry) * (MAX_LOGS - 1));
@@ -91,6 +107,7 @@ void add_log(const char *format, ...) {
     snprintf(logs[log_count].message, sizeof(logs[log_count].message), "%s", message);
     
     log_count++;
+    pthread_mutex_unlock(&logs_mutex);
 }
 
 // 保存配置到文件
@@ -215,6 +232,9 @@ static enum MHD_Result handle_get_request(void *cls, struct MHD_Connection *conn
         json_object_object_add(json, "night_temp_target", json_object_new_double(temp_control->night_temp_target));
         json_object_object_add(json, "hysteresis", json_object_new_double(temp_control->temp_hysteresis));
         json_object_object_add(json, "heater_state", json_object_new_boolean(temp_control->heater_state));
+        json_object_object_add(json, "esp8266_online", json_object_new_boolean(temp_control->esp8266_online));
+        json_object_object_add(json, "day_start_hour", json_object_new_int(temp_control->day_start_hour));
+        json_object_object_add(json, "night_start_hour", json_object_new_int(temp_control->night_start_hour));
         
         const char *json_str = json_object_to_json_string(json);
         response = MHD_create_response_from_buffer(strlen(json_str),
@@ -225,12 +245,14 @@ static enum MHD_Result handle_get_request(void *cls, struct MHD_Connection *conn
     } else if (strcmp(url, "/api/logs") == 0) {
         // 创建日志JSON响应
         json_object *json_array = json_object_new_array();
+        pthread_mutex_lock(&logs_mutex);
         for (int i = 0; i < log_count; i++) {
             json_object *log_obj = json_object_new_object();
             json_object_object_add(log_obj, "time", json_object_new_string(logs[i].timestamp));
             json_object_object_add(log_obj, "msg", json_object_new_string(logs[i].message));
             json_object_array_add(json_array, log_obj);
         }
+        pthread_mutex_unlock(&logs_mutex);
         
         const char *json_str = json_object_to_json_string(json_array);
         response = MHD_create_response_from_buffer(strlen(json_str),
@@ -280,66 +302,112 @@ static enum MHD_Result handle_post_request(void *cls, struct MHD_Connection *con
                              const char *url, const char *method,
                              const char *version, const char *upload_data,
                              size_t *upload_data_size, void **con_cls) {
-    static int dummy;
     struct MHD_Response *response;
     enum MHD_Result ret;
     json_object *response_json = NULL;
-    static char buffer[1024];
-    static size_t buffer_pos = 0;
 
     if (*con_cls == NULL) {
-        *con_cls = &dummy;
-        buffer_pos = 0;
+        PostContext *ctx = calloc(1, sizeof(PostContext));
+        if (!ctx) {
+            return MHD_NO;
+        }
+        *con_cls = ctx;
         return MHD_YES;
     }
 
+    PostContext *ctx = (PostContext *)(*con_cls);
+
     if (*upload_data_size != 0) {
         // 处理上传的数据
-        if (buffer_pos + *upload_data_size > sizeof(buffer) - 1)
+        if (ctx->pos + *upload_data_size > sizeof(ctx->buffer) - 1)
             return MHD_NO;
         
-        memcpy(buffer + buffer_pos, upload_data, *upload_data_size);
-        buffer_pos += *upload_data_size;
+        memcpy(ctx->buffer + ctx->pos, upload_data, *upload_data_size);
+        ctx->pos += *upload_data_size;
         *upload_data_size = 0;
         return MHD_YES;
     }
 
     // 确保数据以null结尾
-    buffer[buffer_pos] = '\0';
+    ctx->buffer[ctx->pos] = '\0';
     
     // 根据URL路由处理不同的POST请求
     if (strcmp(url, "/api/settings") == 0) {
         // 解析JSON请求
-        json_object *json = json_tokener_parse(buffer);
+        json_object *json = json_tokener_parse(ctx->buffer);
         if (json) {
             bool config_changed = false;
+            const char *validation_err = NULL;
             
             // 处理白天温度设置
             json_object *day_temp_obj;
             if (json_object_object_get_ex(json, "day_temp_target", &day_temp_obj)) {
-                temp_control->day_temp_target = json_object_get_double(day_temp_obj);
-                logger_log(LOG_LEVEL_INFO, "更新白天目标温度: %.1f°C", temp_control->day_temp_target);
-                config_changed = true;
+                double val = json_object_get_double(day_temp_obj);
+                if (val < 5.0 || val > 30.0) {
+                    validation_err = "白天目标温度必须在 5.0°C ~ 30.0°C 之间";
+                } else {
+                    temp_control->day_temp_target = (float)val;
+                    logger_log(LOG_LEVEL_INFO, "更新白天目标温度: %.1f°C", temp_control->day_temp_target);
+                    config_changed = true;
+                }
             }
             
             // 处理夜间温度设置
             json_object *night_temp_obj;
-            if (json_object_object_get_ex(json, "night_temp_target", &night_temp_obj)) {
-                temp_control->night_temp_target = json_object_get_double(night_temp_obj);
-                logger_log(LOG_LEVEL_INFO, "更新夜间目标温度: %.1f°C", temp_control->night_temp_target);
-                config_changed = true;
+            if (!validation_err && json_object_object_get_ex(json, "night_temp_target", &night_temp_obj)) {
+                double val = json_object_get_double(night_temp_obj);
+                if (val < 5.0 || val > 30.0) {
+                    validation_err = "夜间目标温度必须在 5.0°C ~ 30.0°C 之间";
+                } else {
+                    temp_control->night_temp_target = (float)val;
+                    logger_log(LOG_LEVEL_INFO, "更新夜间目标温度: %.1f°C", temp_control->night_temp_target);
+                    config_changed = true;
+                }
             }
             
             // 处理温度滞后设置
             json_object *hyst_obj;
-            if (json_object_object_get_ex(json, "hysteresis", &hyst_obj)) {
-                temp_control->temp_hysteresis = json_object_get_double(hyst_obj);
-                logger_log(LOG_LEVEL_INFO, "更新温度滞后: %.1f°C", temp_control->temp_hysteresis);
-                config_changed = true;
+            if (!validation_err && json_object_object_get_ex(json, "hysteresis", &hyst_obj)) {
+                double val = json_object_get_double(hyst_obj);
+                if (val < 0.1 || val > 5.0) {
+                    validation_err = "温度滞后必须在 0.1°C ~ 5.0°C 之间";
+                } else {
+                    temp_control->temp_hysteresis = (float)val;
+                    logger_log(LOG_LEVEL_INFO, "更新温度滞后: %.1f°C", temp_control->temp_hysteresis);
+                    config_changed = true;
+                }
+            }
+
+            // 处理白天/夜间时段设置
+            json_object *day_start_obj;
+            if (!validation_err && json_object_object_get_ex(json, "day_start_hour", &day_start_obj)) {
+                int val = json_object_get_int(day_start_obj);
+                if (val < 0 || val > 23) {
+                    validation_err = "白天开始时间必须在 0 ~ 23 之间";
+                } else {
+                    temp_control->day_start_hour = val;
+                    logger_log(LOG_LEVEL_INFO, "更新白天开始时间: %02d:00", val);
+                    config_changed = true;
+                }
+            }
+
+            json_object *night_start_obj;
+            if (!validation_err && json_object_object_get_ex(json, "night_start_hour", &night_start_obj)) {
+                int val = json_object_get_int(night_start_obj);
+                if (val < 0 || val > 23) {
+                    validation_err = "夜间开始时间必须在 0 ~ 23 之间";
+                } else {
+                    temp_control->night_start_hour = val;
+                    logger_log(LOG_LEVEL_INFO, "更新夜间开始时间: %02d:00", val);
+                    config_changed = true;
+                }
             }
             
-            // 如果配置有变化，保存到文件
-            if (config_changed) {
+            if (validation_err) {
+                response_json = json_object_new_object();
+                json_object_object_add(response_json, "status", json_object_new_string("error"));
+                json_object_object_add(response_json, "message", json_object_new_string(validation_err));
+            } else if (config_changed) {
                 if (save_config(temp_control) != 0) {
                     logger_log(LOG_LEVEL_ERROR, "保存配置失败");
                     // 创建错误响应
@@ -353,6 +421,8 @@ static enum MHD_Result handle_post_request(void *cls, struct MHD_Connection *con
                     json_object_object_add(response_json, "day_temp_target", json_object_new_double(temp_control->day_temp_target));
                     json_object_object_add(response_json, "night_temp_target", json_object_new_double(temp_control->night_temp_target));
                     json_object_object_add(response_json, "hysteresis", json_object_new_double(temp_control->temp_hysteresis));
+                    json_object_object_add(response_json, "day_start_hour", json_object_new_int(temp_control->day_start_hour));
+                    json_object_object_add(response_json, "night_start_hour", json_object_new_int(temp_control->night_start_hour));
                 }
             } else {
                 // 没有任何设置被更新
@@ -441,6 +511,7 @@ int start_webserver(TempControl *ctrl) {
     httpd = MHD_start_daemon(MHD_USE_INTERNAL_POLLING_THREAD | MHD_USE_ERROR_LOG,
                             WEB_PORT, NULL, NULL,
                             &request_handler, NULL,
+                            MHD_OPTION_NOTIFY_COMPLETED, request_completed, NULL,
                             MHD_OPTION_CONNECTION_TIMEOUT, (unsigned int)120,
                             MHD_OPTION_END);
     if (httpd == NULL) {

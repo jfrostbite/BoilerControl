@@ -31,6 +31,7 @@ typedef struct {
     float night_temp_target; // 夜间目标温度
     float temp_hysteresis;   // 温度滞后
     int heater_state;       // 加热器状态
+    int esp8266_online;     // ESP8266在线状态
     float current_temp;     // 当前温度
     float current_humidity; // 当前湿度
     int day_start_hour;     // 白天开始时间（小时）

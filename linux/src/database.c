@@ -69,6 +69,13 @@ int db_init(void) {
         return -1;
     }
 
+    // 为时间戳建立索引，加速按日期范围查询
+    rc = sqlite3_exec(db, "CREATE INDEX IF NOT EXISTS idx_temp_data_timestamp ON temp_data(timestamp);", NULL, NULL, &err_msg);
+    if (rc != SQLITE_OK) {
+        logger_log(LOG_LEVEL_ERROR, "创建索引失败: %s", err_msg);
+        sqlite3_free(err_msg);
+    }
+
     return 0;
 }
 
@@ -109,8 +116,45 @@ int db_save_temp_data(float temp, float humidity, int heater_state) {
 char* db_get_temp_data(const char* date) {
     json_object *root = json_object_new_object();
     json_object *data_array = json_object_new_array();
-    
-    /* 简化的查询，使用基础的 ROW_NUMBER 和采样 */
+    json_object *stats_obj = json_object_new_object();
+
+    // 1. 基于全量数据计算当天的精确统计信息
+    const char *stats_sql =
+        "WITH day_rows AS ("
+        "   SELECT "
+        "       timestamp, temperature, heater_state,"
+        "       LAG(timestamp) OVER (ORDER BY timestamp) AS prev_time,"
+        "       LAG(heater_state) OVER (ORDER BY timestamp) AS prev_heater"
+        "   FROM temp_data "
+        "   WHERE timestamp >= datetime(?, '00:00:00') "
+        "   AND timestamp < datetime(?, '+1 day', '00:00:00')"
+        ") "
+        "SELECT "
+        "   COALESCE(AVG(temperature), 0), "
+        "   COALESCE(MIN(temperature), 0), "
+        "   COALESCE(MAX(temperature), 0), "
+        "   COALESCE(SUM("
+        "       CASE WHEN prev_heater = 1 AND (strftime('%s', timestamp) - strftime('%s', prev_time)) BETWEEN 0 AND 300 "
+        "            THEN (strftime('%s', timestamp) - strftime('%s', prev_time)) "
+        "            ELSE 0 END"
+        "   ), 0) "
+        "FROM day_rows;";
+
+    sqlite3_stmt *stats_stmt;
+    if (sqlite3_prepare_v2(db, stats_sql, -1, &stats_stmt, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(stats_stmt, 1, date, -1, SQLITE_STATIC);
+        sqlite3_bind_text(stats_stmt, 2, date, -1, SQLITE_STATIC);
+        if (sqlite3_step(stats_stmt) == SQLITE_ROW) {
+            json_object_object_add(stats_obj, "avg_temp", json_object_new_double(sqlite3_column_double(stats_stmt, 0)));
+            json_object_object_add(stats_obj, "min_temp", json_object_new_double(sqlite3_column_double(stats_stmt, 1)));
+            json_object_object_add(stats_obj, "max_temp", json_object_new_double(sqlite3_column_double(stats_stmt, 2)));
+            int heating_minutes = (int)((sqlite3_column_int64(stats_stmt, 3) + 30) / 60);
+            json_object_object_add(stats_obj, "heating_minutes", json_object_new_int(heating_minutes));
+        }
+        sqlite3_finalize(stats_stmt);
+    }
+
+    // 2. 采样曲线数据，同时保留首尾点与加热状态切换点
     const char *sql = 
         "WITH samples AS ("
         "   SELECT "
@@ -118,6 +162,7 @@ char* db_get_temp_data(const char* date) {
         "       temperature,"
         "       humidity,"
         "       heater_state,"
+        "       LAG(heater_state) OVER (ORDER BY timestamp) as prev_heater,"
         "       (ROW_NUMBER() OVER (ORDER BY timestamp)) as rn,"
         "       COUNT(*) OVER () as total"
         "   FROM temp_data "
@@ -126,8 +171,9 @@ char* db_get_temp_data(const char* date) {
         ")"
         "SELECT time, temperature, humidity, heater_state "
         "FROM samples "
-        "WHERE rn = 1 OR rn = (SELECT MAX(rn) FROM samples) OR "  /* 保留首尾点 */
-        "rn % CASE WHEN total > 1000 THEN (total / 300) ELSE 1 END = 0 "  /* 采样点 */
+        "WHERE rn = 1 OR rn = total OR "
+        "(prev_heater IS NOT NULL AND heater_state != prev_heater) OR "
+        "rn % CASE WHEN total > 1000 THEN (total / 300) ELSE 1 END = 0 "
         "ORDER BY time;";
 
     sqlite3_stmt *stmt;
@@ -135,6 +181,8 @@ char* db_get_temp_data(const char* date) {
     
     if (rc != SQLITE_OK) {
         logger_log(LOG_LEVEL_ERROR, "准备SQL语句失败: %s", sqlite3_errmsg(db));
+        json_object_put(stats_obj);
+        json_object_put(data_array);
         json_object_put(root);
         return NULL;
     }
@@ -160,6 +208,7 @@ char* db_get_temp_data(const char* date) {
     sqlite3_finalize(stmt);
     
     json_object_object_add(root, "data", data_array);
+    json_object_object_add(root, "stats", stats_obj);
     
     char *json_str = strdup(json_object_to_json_string(root));
     json_object_put(root);
