@@ -106,6 +106,8 @@ void mqtt_publish_callback(struct mosquitto *mosq, void *obj, int mid) {
 
 // 控制LED的函数
 void control_led(int on) {
+    static int last_led_state = -1;
+
     // 检查当前时间
     time_t now;
     struct tm *timeinfo;
@@ -113,22 +115,21 @@ void control_led(int on) {
     timeinfo = localtime(&now);
     int current_hour = timeinfo->tm_hour;
 
-    // 晚上（22:00-06:00）不显示LED
-    if (current_hour >= 22 || current_hour < 6) {
-        FILE *fp = fopen(LED_TRIGGER_PATH, "w");
-        if (fp) {
-            fprintf(fp, "none");
-            fclose(fp);
-        }
+    // 夜间（22:00-06:00）强制关闭LED，仅白天在加热时闪烁
+    int is_night = (current_hour >= temp_control.night_start_hour ||
+                    current_hour < temp_control.day_start_hour);
+    int effective_on = (!is_night && on) ? 1 : 0;
+
+    if (effective_on == last_led_state) {
         return;
     }
 
-    // 白天正常显示LED
     FILE *fp = fopen(LED_TRIGGER_PATH, "w");
     if (fp) {
-        fprintf(fp, "%s", on ? "heartbeat" : "none");
+        fprintf(fp, "%s", effective_on ? "heartbeat" : "none");
         fclose(fp);
-    } else {
+        last_led_state = effective_on;
+    } else if (!is_night) {
         logger_log(LOG_LEVEL_ERROR, "无法控制LED: %s", strerror(errno));
     }
 }
@@ -352,6 +353,9 @@ int main(int argc, char *argv[]) {
                 }
             }
         }
+
+        // 定时同步LED状态（确保跨22:00或06:00时段边界时及时切换）
+        control_led(temp_control.heater_state);
 
         sleep(30);
     }
