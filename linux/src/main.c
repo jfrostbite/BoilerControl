@@ -209,6 +209,10 @@ void temp_control_loop(TempControl *ctrl, struct mosquitto *mosq) {
     // 在滞后区间内保持当前状态
 }
 
+static float abs_diff(float a, float b) {
+    return a > b ? a - b : b - a;
+}
+
 int main(int argc, char *argv[]) {
     int i2c_fd;
     struct mosquitto *mosq;
@@ -290,6 +294,10 @@ int main(int argc, char *argv[]) {
         return 1;
     }
 
+    int has_valid_temp = 0;
+    int spike_pending = 0;
+    int read_fail_count = 0;
+
     // 主循环
     while (running) {
         time_t current_time = time(NULL);
@@ -297,29 +305,52 @@ int main(int argc, char *argv[]) {
         // 每30秒发送一次心跳包
         if (current_time - last_heartbeat >= 30) {
             rc = mosquitto_publish(mosq, NULL, MQTT_TOPIC_HEARTBEAT, 2, "ping", 0, false);
-                if (rc != MOSQ_ERR_SUCCESS) {
+            if (rc != MOSQ_ERR_SUCCESS) {
                 logger_log(LOG_LEVEL_ERROR, "心跳包发送失败: %s", mosquitto_strerror(rc));
             }
             last_heartbeat = current_time;
         }
 
-        if (aht10_read_sensor(i2c_fd, &temp_control.current_temp, &temp_control.current_humidity) == 0) {
-            logger_log(LOG_LEVEL_INFO, "温度: %.1f°C, 湿度: %.1f%%, 加热器当前状态: %s", 
-                   temp_control.current_temp, temp_control.current_humidity,
-                   temp_control.heater_state ? "开启" : "关闭");
+        float new_temp = 0.0f;
+        float new_humidity = 0.0f;
+        if (aht10_read_filtered(i2c_fd, &new_temp, &new_humidity) == 0) {
+            read_fail_count = 0;
 
-            // 保存温度数据
-            save_temp_data(temp_control.current_temp, temp_control.heater_state);
-
-            // 只在ESP8266在线时执行温控逻辑
-            if (esp8266_online) {
-                // 温度控制逻辑
-                temp_control_loop(&temp_control, mosq);
+            // 突变毛刺保护：单次采样与上次有效温度差值超过 0.5°C 时，需连续两次确认
+            if (has_valid_temp && abs_diff(new_temp, temp_control.current_temp) > 0.5f && !spike_pending) {
+                spike_pending = 1;
+                logger_log(LOG_LEVEL_INFO, "检测到温度突变 (%.2f°C -> %.2f°C)，忽略本次毛刺并等待下次确认",
+                           temp_control.current_temp, new_temp);
             } else {
-                logger_log(LOG_LEVEL_INFO, "ESP8266离线，等待设备重新连接...");
+                spike_pending = 0;
+                has_valid_temp = 1;
+                temp_control.current_temp = new_temp;
+                temp_control.current_humidity = new_humidity;
+
+                logger_log(LOG_LEVEL_INFO, "温度: %.1f°C, 湿度: %.1f%%, 加热器当前状态: %s", 
+                       temp_control.current_temp, temp_control.current_humidity,
+                       temp_control.heater_state ? "开启" : "关闭");
+
+                // 保存温度数据
+                save_temp_data(temp_control.current_temp, temp_control.heater_state);
+
+                // 只在ESP8266在线时执行温控逻辑
+                if (esp8266_online) {
+                    // 温度控制逻辑
+                    temp_control_loop(&temp_control, mosq);
+                } else {
+                    logger_log(LOG_LEVEL_INFO, "ESP8266离线，等待设备重新连接...");
+                }
             }
         } else {
-            logger_log(LOG_LEVEL_ERROR, "读取传感器失败");
+            read_fail_count++;
+            logger_log(LOG_LEVEL_ERROR, "读取传感器失败 (连续第 %d 次)", read_fail_count);
+            if (read_fail_count >= 3) {
+                logger_log(LOG_LEVEL_INFO, "尝试重新初始化 AHT10 传感器");
+                if (aht10_reinit(i2c_fd) == 0) {
+                    read_fail_count = 0;
+                }
+            }
         }
 
         sleep(30);

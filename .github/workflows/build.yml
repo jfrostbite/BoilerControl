@@ -1,0 +1,54 @@
+name: Build BoilerControl (Linux ARM64)
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Enable ARM64 multiarch and install dependencies
+        run: |
+          sudo dpkg --add-architecture arm64
+          if [ -f /etc/apt/sources.list.d/ubuntu.sources ]; then
+            sudo sed -i '/^Architectures:/d' /etc/apt/sources.list.d/ubuntu.sources
+            sudo sed -i '/^Types:/a Architectures: amd64' /etc/apt/sources.list.d/ubuntu.sources
+          fi
+          cat <<'EOF' | sudo tee /etc/apt/sources.list.d/arm64.sources > /dev/null
+          Types: deb
+          URIs: http://ports.ubuntu.com/ubuntu-ports
+          Suites: noble noble-updates noble-security
+          Components: main universe
+          Architectures: arm64
+          Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
+          EOF
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential \
+            gcc-aarch64-linux-gnu \
+            libmosquitto-dev:arm64 \
+            libmicrohttpd-dev:arm64 \
+            libjson-c-dev:arm64 \
+            libsqlite3-dev:arm64
+
+      - name: Build temp_control (ARM64)
+        run: |
+          cd linux
+          make CFLAGS="-Wall -O2" LDFLAGS="-lmosquitto -lmicrohttpd -ljson-c -lsqlite3"
+          file temp_control
+
+      - name: Upload temp_control artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: temp_control-arm64
+          path: linux/temp_control
+          retention-days: 30
+
