@@ -51,16 +51,11 @@ make
 
 3. 安装：
 ```bash
-# 创建配置目录
-sudo mkdir -p /etc/boiler_control
-sudo mkdir -p /var/lib/boiler_control
-
 # 复制可执行文件
 sudo cp temp_control /usr/local/bin/
 
-# 设置权限
-sudo chown -R $USER:$USER /etc/boiler_control
-sudo chown -R $USER:$USER /var/lib/boiler_control
+# 创建配置和数据目录（如以 root 服务运行，则对应 /root/.config/temp_control/data）
+mkdir -p ~/.config/temp_control/data
 ```
 
 4. 配置 MQTT：
@@ -92,8 +87,6 @@ ExecStart=/usr/local/bin/temp_control
 Restart=always
 User=root
 Group=root
-Environment=DATA_DIR=/var/lib/boiler_control
-Environment=CONFIG_DIR=/etc/boiler_control
 
 [Install]
 WantedBy=multi-user.target
@@ -117,8 +110,8 @@ sudo systemctl start boiler-control
    - 温度滞后值
 
 3. 数据存储：
-   - 温度数据保存在 `/var/lib/boiler_control/temp_data.db`
-   - 配置文件保存在 `/etc/boiler_control/config.json`
+   - 温度数据保存在 `~/.config/temp_control/data/temp_data.db`（以 `root` 运行时为 `/root/.config/temp_control/data/temp_data.db`）
+   - 配置文件保存在 `~/.config/temp_control/config.json`（以 `root` 运行时为 `/root/.config/temp_control/config.json`）
    - 系统日志保存在 `/var/log/syslog`
 
 4. LED 指示：
@@ -164,7 +157,7 @@ sudo journalctl -u boiler-control -f
    - MQTT 服务建议设置用户名和密码
 
 2. 数据备份：
-   - 建议定期备份 `/var/lib/boiler_control` 目录
+   - 建议定期备份 `~/.config/temp_control/data` 目录（以 `root` 运行时为 `/root/.config/temp_control/data`）
    - 可以使用 cron 任务自动备份
 
 3. 性能优化：
