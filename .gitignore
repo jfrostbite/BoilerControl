@@ -59,3 +59,5 @@ config.json
 *.tmp
 *.bak
 *.backup
+
+files/
